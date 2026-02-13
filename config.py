@@ -1,5 +1,5 @@
 # Discord Webhook URL
-DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1470806506692808893/Rvi-Y6i4H_fcq3J4ZrheQkELn2TZxg-nqO-5draetU9aBx38Gjm6JxRPV7bQZnOGvx0L"
+DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1471723979936108725/md8qogjp2-Klpy3ar0VVTrsclFmZuhiwBG8IXrhzd_NtSzF_mDqNtsq_3InM5JLvzMeb"
 
 # Camera Name
 CAMERA_NAME = "Security Cam 01"

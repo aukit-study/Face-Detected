@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+face_cache.json
+captured_faces/
+.venv/
+.env
