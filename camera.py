@@ -4,6 +4,7 @@ import time
 import numpy as np
 
 import os
+import json
 from datetime import datetime
 import config
 
@@ -51,8 +52,12 @@ class VideoCamera:
 
         # Face Tracker
         from centroidtracker import CentroidTracker
-        self.tracker = CentroidTracker(maxDisappeared=40)
-        self.captured_ids = set() 
+        # increased maxDistance for 1080p resolution
+        self.tracker = CentroidTracker(maxDisappeared=80, maxDistance=200)
+        self.captured_ids = set()
+        self.sent_face_hashes = [] # List of {hash, time} 
+        self.last_global_alert_time = 0 # FOR ALERT COOLDOWN 
+        self.load_hashes() # Load from file
         
         # 4. IMPROVEMENT: Persistence Counter
         self.id_persistence = {}
@@ -111,6 +116,26 @@ class VideoCamera:
         # Open new video
         self.video = self._open_video()
 
+    def load_hashes(self):
+        try:
+            if os.path.exists("face_cache.json"):
+                with open("face_cache.json", "r") as f:
+                    self.sent_face_hashes = json.load(f)
+                # Filter old hashes immediately
+                current_time = time.time()
+                self.sent_face_hashes = [h for h in self.sent_face_hashes if current_time - h['time'] < config.FACE_HASH_TIMEOUT]
+                print(f"Loaded {len(self.sent_face_hashes)} face hashes from cache.")
+        except Exception as e:
+            print(f"Error loading hash cache: {e}")
+            self.sent_face_hashes = []
+
+    def save_hashes(self):
+        try:
+            with open("face_cache.json", "w") as f:
+                json.dump(self.sent_face_hashes, f)
+        except Exception as e:
+            print(f"Error saving hash cache: {e}")
+
     def _open_video(self):
         if self.is_youtube:
             try:
@@ -119,7 +144,10 @@ class VideoCamera:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(self.source, download=False)
                     url = info['url']
-                    return cv2.VideoCapture(url)
+                    cap = cv2.VideoCapture(url)
+                    # Try to set buffer size to reduce read errors
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+                    return cap
             except Exception as e:
                 print(f"Error extracting YouTube stream: {e}")
                 return cv2.VideoCapture(0) # Fallback to local
@@ -182,6 +210,17 @@ class VideoCamera:
         except:
             return False
 
+    def compute_dhash(self, image, hash_size=8):
+        # Resize to (hash_size + 1, hash_size)
+        resized = cv2.resize(image, (hash_size + 1, hash_size))
+        # Convert to grayscale
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        
+        diff = gray[:, 1:] > gray[:, :-1]
+        
+        # Convert binary array to hex string
+        return hex(int(''.join(['1' if x else '0' for x in diff.flatten()]), 2))[2:]
+
     def process_faces(self, frame):
         h, w, c = frame.shape
         rects = []
@@ -199,17 +238,17 @@ class VideoCamera:
                     confidence = face[-1]
                     
                     # 2. IMPROVEMENT: Tiny Face Filter
-                    if width < 40 or height < 40:
+                    if width < config.MIN_FACE_SIZE or height < config.MIN_FACE_SIZE:
                         continue 
                     
                     # Ensure boxes are within frame
                     x = max(0, x)
                     y = max(0, y)
                     
-                    # Draw
-                    cv2.rectangle(frame, (x, y), (x+width, y+height), (0, 255, 255), 2)
-                    cv2.putText(frame, f"{int(confidence * 100)}%", (x, y - 10), 
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
+                    # Draw - RESTORED RECTANGLE
+                    cv2.rectangle(frame, (x, y), (x+width, y+height), (0, 255, 255), 1)
+                    # cv2.putText(frame, f"{int(confidence * 100)}%", (x, y - 10), 
+                    #        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
                     
                     rects.append((x, y, x+width, y+height))
         else:
@@ -218,7 +257,7 @@ class VideoCamera:
             faces = self.face_cascade.detectMultiScale(gray, 1.1, 4)
             for (x, y, w_box, h_box) in faces:
                 # Tiny Face Check Fallback
-                if w_box < 40 or h_box < 40:
+                if w_box < config.MIN_FACE_SIZE or h_box < config.MIN_FACE_SIZE:
                     continue
                     
                 rects.append((x, y, x+w_box, y+h_box))
@@ -240,11 +279,20 @@ class VideoCamera:
             # Update Persistence
             self.id_persistence[objectID] = self.id_persistence.get(objectID, 0) + 1
             
-            # Draw ID
+
+            # Draw ID - MOVED ABOVE BOX
             text = f"ID {objectID}"
-            cv2.putText(frame, text, (centroid[0] - 10, centroid[1] - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-            cv2.circle(frame, (centroid[0], centroid[1]), 4, (0, 255, 0), -1)
+            # Find the top-left corner of the bbox for this ID if available
+            if objectID in obj_bboxes:
+                (bx, by, bw, bh) = obj_bboxes[objectID]
+                cv2.putText(frame, text, (bx, by - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+            else:
+                # Fallback to centroid if bbox lost temporarily
+                cv2.putText(frame, text, (centroid[0] - 10, centroid[1] - 10),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+            
+            # cv2.circle(frame, (centroid[0], centroid[1]), 4, (0, 255, 0), -1)
             
             # Save Logic
             if objectID not in self.captured_ids:
@@ -260,49 +308,95 @@ class VideoCamera:
                         # 1. Capture Full Frame
                         face_img = frame.copy()
                         
-                        # 2. Capture Face Crop
+                        # 2. Capture Face Crop (Padded)
                         face_crop_img = None
                         try:
-                            # Clamp coordinates
-                            startX = max(0, startX)
-                            startY = max(0, startY)
-                            endX = min(w, endX)
-                            endY = min(h, endY)
-                            face_crop_img = frame[startY:endY, startX:endX]
+                            # Calculate Padding
+                            pad_w = int(width * config.CAPTURE_PADDING_RATIO / 2)
+                            pad_h = int(height * config.CAPTURE_PADDING_RATIO / 2)
                             
+                            startX_pad = max(0, startX - pad_w)
+                            startY_pad = max(0, startY - pad_h)
+                            endX_pad = min(w, endX + pad_w)
+                            endY_pad = min(h, endY + pad_h)
+
+                            face_crop_img = frame[startY_pad:endY_pad, startX_pad:endX_pad]
+                            
+                            if face_crop_img is None or face_crop_img.size == 0:
+                                print(f"Skipping ID {objectID}: Face crop failed (empty)")
+                                continue
+
                             # 3. IMPROVEMENT: Check Blur on Crop
                             if self.is_blurry(face_crop_img):
                                 print(f"Skipping ID {objectID}: Image too blurry")
-                                # We don't mark as captured, so we retry next frame
                                 continue 
+
+                            # 4. IMPROVEMENT: Check Duplicate Hash
+                            curr_hash = self.compute_dhash(face_crop_img)
+                            is_duplicate = False
+                            current_time = time.time()
+                            
+                            # Cleanup old hashes (older than timeout)
+                            self.sent_face_hashes = [h for h in self.sent_face_hashes if current_time - h['time'] < config.FACE_HASH_TIMEOUT]
+                            
+                            min_dist = 100
+                            for h_item in self.sent_face_hashes:
+                                # Hamming distance
+                                dist = bin(int(curr_hash, 16) ^ int(h_item['hash'], 16)).count('1')
+                                if dist < min_dist:
+                                    min_dist = dist
+                                    
+                                if dist < config.FACE_HASH_THRESHOLD:
+                                    print(f"Skipping ID {objectID}: Duplicate face detected (Dist: {dist} < {config.FACE_HASH_THRESHOLD})")
+                                    is_duplicate = True
+                                    break
+                            
+                            if is_duplicate:
+                                continue
+                            
+                            print(f"ID {objectID} Hash Unique (Min Dist: {min_dist}). Proceeding...")
+                            
+                            # 5. IMPROVEMENT: GLOBAL COOLDOWN
+                            if time.time() - self.last_global_alert_time < config.ALERT_COOLDOWN:
+                                print(f"Skipping ID {objectID}: Global Cooldown Active")
+                                continue
                                 
-                        except:
-                            pass
+                            # Add to hash list and SAVE
+                            self.sent_face_hashes.append({'hash': curr_hash, 'time': current_time})
+                            self.save_hashes()
+                        except Exception as e:
+                            print(f"Error during crop/hash processing for ID {objectID}: {e}")
+                            continue # STRICT: If we can't verify hash, do not capture
 
-                        if face_img.size > 0:
-                            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                            
-                            # Save Full Frame
-                            filename = f"{self.capture_dir}/face_ID{objectID}_{timestamp}_full.jpg"
-                            cv2.imwrite(filename, face_img)
-                            
-                            # Save Crop (if valid)
-                            crop_filename = None
-                            if face_crop_img is not None and face_crop_img.size > 0:
-                                crop_filename = f"{self.capture_dir}/face_ID{objectID}_{timestamp}_crop.jpg"
-                                try:
-                                    cv2.imwrite(crop_filename, face_crop_img)
-                                except:
-                                    crop_filename = None
+                        # Proceed to Save
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        
+                        # Save Full Frame
+                        filename = f"{self.capture_dir}/face_ID{objectID}_{timestamp}_full.jpg"
+                        cv2.imwrite(filename, face_img)
+                        
+                        # Save Crop
+                        crop_filename = f"{self.capture_dir}/face_ID{objectID}_{timestamp}_crop.jpg"
+                        cv2.imwrite(crop_filename, face_crop_img)
 
-                            print(f"Captured ID {objectID}: {filename}")
-                            
-                            self.captured_ids.add(objectID)
-                            
-                            if self.notifier:
-                                threading.Thread(target=self.notifier.send_alert, args=(filename, crop_filename)).start()
+                        print(f"Captured ID {objectID}: {filename}")
+                        
+                        self.captured_ids.add(objectID)
+                        print(f"🔒 ID {objectID} locked. No further captures for this ID.")
+                        
+                        if self.notifier:
+                            self.last_global_alert_time = time.time()
+                            threading.Thread(target=self.notifier.send_alert, args=(filename, crop_filename, objectID)).start()
                 except Exception as e:
                     print(f"Error processing face ID {objectID}: {e}")
+                except Exception as e:
+                    print(f"Error processing face ID {objectID}: {e}")
+
+        # Display IDs at the top of the frame
+        if objects:
+            id_list = ", ".join([str(oid) for oid in objects.keys()])
+            cv2.putText(frame, f"Active IDs: {id_list}", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
         return frame
 

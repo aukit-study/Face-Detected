@@ -397,10 +397,11 @@
                         }
                     }
 
-                    // Parse Time (last part usually YYYYMMDD_HHMMSS.jpg)
-                    const timeMatch = filename.match(/(\d{6})\.jpg$/);
+                    // Parse Time from format: ..._YYYYMMDD_HHMMSS_...
+                    // Matches _20260213_113000_
+                    const timeMatch = filename.match(/_(\d{8})_(\d{6})/);
                     if (timeMatch) {
-                        const t = timeMatch[1];
+                        const t = timeMatch[2]; // The HHMMSS part
                         timeDisplay = `${t.slice(0, 2)}:${t.slice(2, 4)}:${t.slice(4, 6)}`;
                     }
 
